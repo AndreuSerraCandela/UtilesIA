@@ -12,6 +12,8 @@ import logging
 import os
 import re
 import shutil
+import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Cambiad si comprobáis que el servidor cargó el código actual (útil si POST /process-json da 404).
-APP_BUILD = "2026-05-05-layout-dedupe-plain"
+APP_BUILD = "2026-06-10-pdf-multipage-layout"
 
 # Ruta del fichero utilesia.env aplicado al arrancar (solo lectura para /settings).
 _UTILESIA_ENV_SOURCE: str | None = None
@@ -123,15 +125,20 @@ Columnas numéricas del PDF (rellena cada una con el valor **literal** de la tab
 - **netUnitPrice**: precio unitario **neto** tras dto (Neto, P. Neto).
 - **lineAmount**: **importe total de línea** (Importe, Total línea). Es cantidad × neto habitualmente; NO lo uses como precio unitario.
 - **documentDiscountPct**: porcentaje de descuento **tal como en el PDF** (Dto, Desc, %); ej. 52 para "52,00". **0** si no hay número o solo texto ("Oferta").
+- Si las columnas son Cantidad | Precio unitario | Desc.% | Impuestos | Importe, **quantity=Cantidad**, **listUnitPrice=Precio unitario**, **documentDiscountPct=Desc.%**, **lineAmount=Importe**. El porcentaje de **Impuestos/IVA** no es descuento ni precio.
+- Si las columnas son Cant./Cantidad | Precio | U.Pr. | DTO. | Importe, **U.Pr. suele ser unidad/presentación** (ej. 1 PCE), no precio neto: **documentDiscountPct=DTO.** y **lineAmount=Importe**.
 
 **vendorItemNo**: código/ref. artículo del PDF. **PROHIBIDO** usar código numérico de artículo como precio en listUnitPrice, netUnitPrice o directUnitCost.
 
 **Compatibilidad pedidos (directUnitCost + lineDiscountPct)** — deben ser coherentes entre sí (el cliente puede ignorar columnas extendidas y usar solo estos dos):
-- Si **netUnitPrice** > 0: **directUnitCost** = netUnitPrice y **lineDiscountPct** = **0** (el dto del PDF queda reflejado en documentDiscountPct y en la diferencia lista→neto).
-- Si **netUnitPrice** es 0 pero **listUnitPrice** > 0: **directUnitCost** = listUnitPrice y **lineDiscountPct** = documentDiscountPct.
+- Para Business Central con "Neto = Precio + Descuento": si el PDF trae descuento explícito y **listUnitPrice** > 0, **directUnitCost** debe ser el precio neto unitario (listUnitPrice × (1 - documentDiscountPct/100)) y **lineDiscountPct** = documentDiscountPct. BC lo convertirá a precio bruto + descuento.
+- Si no hay descuento explícito pero **netUnitPrice** > 0: **directUnitCost** = netUnitPrice y **lineDiscountPct** = **0**.
+- Si **netUnitPrice** es 0 pero **listUnitPrice** > 0 y hay descuento: calcula directUnitCost como neto unitario.
 - Si solo hay un precio unitario sin columnas separadas: ponlo en listUnitPrice o netUnitPrice según el encabezado del PDF; directUnitCost igual al precio que corresponda aplicar en pedido; documentDiscountPct y lineDiscountPct coherentes con la fila.
 
-Ejemplo: Precio 265, Desc 40, Neto 159 → listUnitPrice **265**, documentDiscountPct **40**, netUnitPrice **159**, lineAmount según importe línea, directUnitCost **159**, lineDiscountPct **0**.
+Ejemplo: Precio 265, Desc 40, Neto 159 → listUnitPrice **265**, documentDiscountPct **40**, netUnitPrice **159**, lineAmount según importe línea, directUnitCost **159**, lineDiscountPct **40**.
+Ejemplo: Cantidad 6,000, Precio unitario 61,34, Desc.% 15,00, Impuestos 10%, Importe 312,83 → quantity **6**, listUnitPrice **61.34**, documentDiscountPct **15**, lineAmount **312.83**, directUnitCost **52.139**, lineDiscountPct **15**.
+Ejemplo: Cant. 1, Precio 67,06, U.Pr. 1 PCE, DTO. 60,00%, Importe 26,82 → quantity **1**, listUnitPrice **67.06**, documentDiscountPct **60**, lineAmount **26.82**, directUnitCost **26.824**, lineDiscountPct **60**.
 
 OBLIGATORIO en numeros JSON: solo **PUNTO** decimal (ej. 37.92). PROHIBIDO la coma en numeros.
 **quantity** con punto si es decimal (ej. 2.0).
@@ -139,10 +146,14 @@ Incluye **siempre** en cada objeto las claves listUnitPrice, netUnitPrice, lineA
 El array JSON debe estar COMPLETO (no truncar la respuesta)."""
 
 _SYSTEM_RULES_TABLE_ROWS = """Si hay seccion "### LINEAS_DETALLE_ALINEADAS_POR_COORDENADAS" y/o "### TABLAS_PYMUPDF":
-- Prioriza LINEAS_DETALLE (filas codigo | descripcion | cantidad | precio_unitario | importe_linea) como fuente por fila; el texto plano suele tener numeros en orden incorrecto o **repetir** el mismo listado de articulos.
+- Prioriza LINEAS_DETALLE como fuente por fila; el texto plano suele tener numeros en orden incorrecto o **repetir** el mismo listado de articulos.
+- LINEAS_DETALLE puede venir como:
+  - codigo | descripcion | cantidad | precio_unitario | importe_linea
+  - codigo | descripcion | cantidad | precio_unitario | descuento_pct | neto_unitario | importe_linea
 - Si LINEAS_DETALLE incluye **DETALLE_CANONICO: N filas**, el array JSON debe tener **exactamente N** objetos, en el **mismo orden**, sin filas inventadas ni duplicar el bloque de lineas otra vez.
 - Una descripcion que en el PDF ocupa **varias lineas** es **una sola fila** de detalle: en LINEAS_DETALLE ya suele ir el texto unido; genera **un solo** objeto JSON (no uno por linea de texto del PDF).
-- **listUnitPrice** = precio unitario de la fila si la tabla es precio bruto; si la cabecera indica precio neto, usa **netUnitPrice**. **lineAmount** = importe_linea. **documentDiscountPct** si aparece dto en esa fila o en cabecera clara.
+- Si la fila trae descuento_pct y neto_unitario: **listUnitPrice** = precio_unitario, **documentDiscountPct** = descuento_pct, **netUnitPrice** = neto_unitario, **directUnitCost** = neto_unitario, **lineDiscountPct** = descuento_pct, **lineAmount** = importe_linea.
+- Si no trae neto_unitario: **listUnitPrice** = precio unitario de la fila si la tabla es precio bruto; si la cabecera indica precio neto, usa **netUnitPrice**. **lineAmount** = importe_linea. **documentDiscountPct** si aparece dto en esa fila o en cabecera clara.
 - Comprueba cantidad * precio unitario ≈ importe_linea (tolerancia redondeo).
 - Para "### TABLAS_PYMUPDF": mismas reglas por fila.
 - Codigo → vendorItemNo; nunca como precio."""
@@ -150,7 +161,8 @@ _SYSTEM_RULES_TABLE_ROWS = """Si hay seccion "### LINEAS_DETALLE_ALINEADAS_POR_C
 _SYSTEM_RULES_DESCRIPTION_QUALITY = """Calidad de **description**:
 - Copia la descripcion de CADA linea tal como aparece en el PDF para esa linea. Esta PROHIBIDO reutilizar la misma descripcion en todos los objetos si en el documento las descripciones son distintas (LAMPARA, BOMBILLA, CABLE, etc. deben ser textos distintos).
 - Si una descripcion es muy larga, recortala pero sin sustituirla por la de otra linea.
-- Si LINEAS_DETALLE ya une una descripcion multilinea en una sola fila codigo|descripcion|..., usa ese texto unido en **description** (no partas en dos objetos JSON)."""
+- Si LINEAS_DETALLE ya une una descripcion multilinea en una sola fila codigo|descripcion|..., usa ese texto unido en **description** (no partas en dos objetos JSON).
+- En **description** evita comillas dobles sin escapar (pulgadas: escribe 1/2 pulg. o 1/2\\" o usa comillas simples). El JSON debe ser parseable."""
 
 _SYSTEM_PROMPT_CORE_NO_HISTORY = (
     """Eres un extractor de datos de presupuestos PDF (obras, suministros, servicios).
@@ -220,6 +232,425 @@ def build_user_prompt(extracted_pdf_text: str, purchase_history_lines: list[str]
     return doc + USER_PROMPT_HISTORY_BLOCK.format(history=history)
 
 
+_RAG_STOPWORDS = frozenset(
+    {
+        "con",
+        "del",
+        "las",
+        "los",
+        "para",
+        "por",
+        "una",
+        "unos",
+        "unas",
+        "sin",
+        "que",
+        "este",
+        "esta",
+        "tipo",
+        "linea",
+        "lineas",
+        "pagina",
+        "cantidad",
+        "precio",
+        "importe",
+        "total",
+        "dto",
+        "neto",
+        "codigo",
+        "descripcion",
+        "fecha",
+        "factura",
+        "pedido",
+        "albaran",
+        "purchase",
+        "invoice",
+        "item",
+        "account",
+        "resource",
+    }
+)
+
+
+def _normalize_for_search(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text.lower())
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text
+
+
+def _search_tokens(text: str) -> set[str]:
+    normalized = _normalize_for_search(text)
+    tokens = set(re.findall(r"[a-z0-9][a-z0-9_./-]{2,}", normalized))
+    return {t for t in tokens if t not in _RAG_STOPWORDS and not t.isdigit()}
+
+
+def _parse_history_line(line: str) -> tuple[str, str, str, str]:
+    parts = [p.strip() for p in str(line).split("|", 3)]
+    while len(parts) < 4:
+        parts.append("")
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def _history_line_score(
+    doc_tokens: set[str],
+    history_line: str,
+    index: int,
+    total: int,
+) -> float:
+    line_type, no, desc, _date = _parse_history_line(history_line)
+    hist_tokens = _search_tokens(" ".join((line_type, no, desc)))
+    if not hist_tokens:
+        return 0.0
+
+    common = len(doc_tokens & hist_tokens)
+    union = len(doc_tokens | hist_tokens) or 1
+    coverage = common / len(hist_tokens)
+    jaccard = common / union
+    recency_boost = 0.08 * (1 - (index / max(total, 1)))
+    return coverage * 0.8 + jaccard * 0.2 + recency_boost
+
+
+def select_relevant_purchase_history(
+    extracted_pdf_text: str,
+    purchase_history_lines: list[str],
+) -> tuple[list[str], dict[str, Any]]:
+    """
+    Reduce el histórico que verá el LLM.
+
+    Es una primera capa RAG sin dependencias: similitud léxica + unas líneas frecuentes
+    como fallback de "moda" por proveedor. Desactivado por defecto para no alterar el
+    flujo actual.
+    """
+    original = [line.strip() for line in purchase_history_lines if line and str(line).strip()]
+    meta: dict[str, Any] = {
+        "enabled": False,
+        "original_count": len(original),
+        "selected_count": len(original),
+        "method": "full_history",
+    }
+
+    if not env_flag_enabled("UTILESIA_RAG_HISTORY", default=False):
+        return original, meta
+    if not original:
+        meta["enabled"] = True
+        meta["method"] = "empty_history"
+        return original, meta
+
+    try:
+        top_k = int(os.environ.get("UTILESIA_RAG_HISTORY_TOP_K", "40").strip())
+    except ValueError:
+        top_k = 40
+    try:
+        keep_common = int(os.environ.get("UTILESIA_RAG_HISTORY_KEEP_COMMON", "8").strip())
+    except ValueError:
+        keep_common = 8
+    top_k = max(5, min(top_k, len(original)))
+    keep_common = max(0, min(keep_common, top_k))
+
+    if len(original) <= top_k:
+        meta.update({"enabled": True, "method": "already_small"})
+        return original, meta
+
+    doc_tokens = _search_tokens(extracted_pdf_text)
+    scored = [
+        (_history_line_score(doc_tokens, line, idx, len(original)), idx, line)
+        for idx, line in enumerate(original)
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    selected_by_index: dict[int, str] = {}
+    for _score, idx, line in scored[: max(0, top_k - keep_common)]:
+        selected_by_index[idx] = line
+
+    pair_counter: Counter[tuple[str, str]] = Counter()
+    first_line_for_pair: dict[tuple[str, str], tuple[int, str]] = {}
+    for idx, line in enumerate(original):
+        line_type, no, _desc, _date = _parse_history_line(line)
+        pair = (line_type, no)
+        if not line_type or not no:
+            continue
+        pair_counter[pair] += 1
+        first_line_for_pair.setdefault(pair, (idx, line))
+
+    for pair, _count in pair_counter.most_common(keep_common):
+        idx, line = first_line_for_pair[pair]
+        selected_by_index.setdefault(idx, line)
+        if len(selected_by_index) >= top_k:
+            break
+
+    if len(selected_by_index) < top_k:
+        for _score, idx, line in scored:
+            selected_by_index.setdefault(idx, line)
+            if len(selected_by_index) >= top_k:
+                break
+
+    selected = [selected_by_index[idx] for idx in sorted(selected_by_index.keys())]
+    meta.update(
+        {
+            "enabled": True,
+            "original_count": len(original),
+            "selected_count": len(selected),
+            "method": "lexical_top_k",
+            "top_k": top_k,
+            "keep_common": keep_common,
+            "doc_token_count": len(doc_tokens),
+        }
+    )
+    logger.info(
+        "RAG historico: %s -> %s lineas (top_k=%s, keep_common=%s)",
+        len(original),
+        len(selected),
+        top_k,
+        keep_common,
+    )
+    return selected, meta
+
+
+def sql_rag_enabled() -> bool:
+    return env_flag_enabled("UTILESIA_RAG_SQL_ENABLED", default=False)
+
+
+def sql_connection_string() -> str:
+    return os.environ.get("UTILESIA_RAG_SQL_CONNECTION_STRING", "").strip()
+
+
+def sql_history_min_rows() -> int:
+    raw = os.environ.get("UTILESIA_RAG_SQL_MIN_ROWS", "20").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 20
+
+
+def sql_history_fetch_limit() -> int:
+    raw = os.environ.get("UTILESIA_RAG_SQL_FETCH_LIMIT", "2000").strip()
+    try:
+        return max(50, min(int(raw), 20000))
+    except ValueError:
+        return 2000
+
+
+def _sql_connect():
+    conn_str = sql_connection_string()
+    if not conn_str:
+        raise RuntimeError("Falta UTILESIA_RAG_SQL_CONNECTION_STRING")
+    try:
+        import pyodbc
+    except ImportError as exc:
+        raise RuntimeError("Falta pyodbc: instale pip install pyodbc") from exc
+    return pyodbc.connect(conn_str, timeout=5)
+
+
+def ensure_sql_history_schema() -> None:
+    if not sql_rag_enabled():
+        return
+    with _sql_connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+IF OBJECT_ID(N'dbo.UtilesIA_PurchaseHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.UtilesIA_PurchaseHistory (
+        id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        vendor_no NVARCHAR(50) NOT NULL,
+        line_type NVARCHAR(30) NOT NULL,
+        no NVARCHAR(50) NOT NULL,
+        vendor_item_no NVARCHAR(100) NULL,
+        description NVARCHAR(500) NOT NULL,
+        normalized_text NVARCHAR(1000) NOT NULL,
+        source_document_type NVARCHAR(50) NULL,
+        source_document_no NVARCHAR(50) NULL,
+        source_line_no INT NULL,
+        posting_date DATE NULL,
+        created_at DATETIME2 NOT NULL CONSTRAINT DF_UtilesIA_PurchaseHistory_created_at DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL CONSTRAINT DF_UtilesIA_PurchaseHistory_updated_at DEFAULT SYSUTCDATETIME()
+    );
+END
+"""
+        )
+        cur.execute(
+            """
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = N'IX_UtilesIA_PurchaseHistory_vendor'
+      AND object_id = OBJECT_ID(N'dbo.UtilesIA_PurchaseHistory')
+)
+    CREATE INDEX IX_UtilesIA_PurchaseHistory_vendor
+    ON dbo.UtilesIA_PurchaseHistory(vendor_no, posting_date DESC, id DESC);
+"""
+        )
+        cur.execute(
+            """
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = N'UX_UtilesIA_PurchaseHistory_source'
+      AND object_id = OBJECT_ID(N'dbo.UtilesIA_PurchaseHistory')
+)
+    CREATE UNIQUE INDEX UX_UtilesIA_PurchaseHistory_source
+    ON dbo.UtilesIA_PurchaseHistory(source_document_type, source_document_no, source_line_no)
+    WHERE source_document_type IS NOT NULL
+      AND source_document_no IS NOT NULL
+      AND source_line_no IS NOT NULL;
+"""
+        )
+        conn.commit()
+
+
+def sql_normalized_history_text(line: PurchaseHistoryUpsertBody) -> str:
+    return _normalize_for_search(
+        " ".join(
+            x
+            for x in (
+                line.vendor_no,
+                line.vendor_item_no or "",
+                line.line_type,
+                line.no,
+                line.description,
+            )
+            if x
+        )
+    )[:1000]
+
+
+def upsert_sql_purchase_history(line: PurchaseHistoryUpsertBody) -> dict[str, Any]:
+    if not sql_rag_enabled():
+        return {"enabled": False, "upserted": False, "reason": "UTILESIA_RAG_SQL_ENABLED=0"}
+
+    ensure_sql_history_schema()
+    normalized = sql_normalized_history_text(line)
+    vendor_no = line.vendor_no.strip()
+    line_type = line.line_type.strip()
+    no = line.no.strip()
+    description = line.description.strip()
+    if not vendor_no or not line_type or not no or not description:
+        raise HTTPException(400, "vendor_no, line_type, no y description son obligatorios")
+
+    source_document_type = (line.source_document_type or "").strip() or None
+    source_document_no = (line.source_document_no or "").strip() or None
+    source_line_no = line.source_line_no
+
+    with _sql_connect() as conn:
+        cur = conn.cursor()
+        if source_document_type and source_document_no and source_line_no is not None:
+            cur.execute(
+                """
+MERGE dbo.UtilesIA_PurchaseHistory AS target
+USING (SELECT ? AS source_document_type, ? AS source_document_no, ? AS source_line_no) AS src
+ON target.source_document_type = src.source_document_type
+   AND target.source_document_no = src.source_document_no
+   AND target.source_line_no = src.source_line_no
+WHEN MATCHED THEN UPDATE SET
+    vendor_no = ?,
+    line_type = ?,
+    no = ?,
+    vendor_item_no = ?,
+    description = ?,
+    normalized_text = ?,
+    posting_date = TRY_CONVERT(date, ?),
+    updated_at = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (
+    vendor_no, line_type, no, vendor_item_no, description, normalized_text,
+    source_document_type, source_document_no, source_line_no, posting_date
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRY_CONVERT(date, ?));
+""",
+                source_document_type,
+                source_document_no,
+                source_line_no,
+                vendor_no,
+                line_type,
+                no,
+                (line.vendor_item_no or "").strip() or None,
+                description,
+                normalized,
+                line.posting_date,
+                vendor_no,
+                line_type,
+                no,
+                (line.vendor_item_no or "").strip() or None,
+                description,
+                normalized,
+                source_document_type,
+                source_document_no,
+                source_line_no,
+                line.posting_date,
+            )
+        else:
+            cur.execute(
+                """
+INSERT INTO dbo.UtilesIA_PurchaseHistory (
+    vendor_no, line_type, no, vendor_item_no, description, normalized_text,
+    source_document_type, source_document_no, source_line_no, posting_date
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, TRY_CONVERT(date, ?));
+""",
+                vendor_no,
+                line_type,
+                no,
+                (line.vendor_item_no or "").strip() or None,
+                description,
+                normalized,
+                source_document_type,
+                source_document_no,
+                source_line_no,
+                line.posting_date,
+            )
+        conn.commit()
+    return {"enabled": True, "upserted": True}
+
+
+def load_sql_purchase_history_lines(vendor_no: str) -> tuple[list[str], dict[str, Any]]:
+    meta: dict[str, Any] = {
+        "enabled": sql_rag_enabled(),
+        "source": "none",
+        "vendor_no": vendor_no,
+        "row_count": 0,
+    }
+    if not sql_rag_enabled() or not vendor_no:
+        return [], meta
+
+    try:
+        ensure_sql_history_schema()
+        with _sql_connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+SELECT COUNT(*)
+FROM dbo.UtilesIA_PurchaseHistory
+WHERE vendor_no = ?;
+""",
+                vendor_no,
+            )
+            count_row = cur.fetchone()
+            row_count = int(count_row[0] or 0) if count_row else 0
+            meta["row_count"] = row_count
+            min_rows = sql_history_min_rows()
+            meta["min_rows"] = min_rows
+            if row_count < min_rows:
+                meta["source"] = "sql_insufficient_rows"
+                return [], meta
+
+            limit = sql_history_fetch_limit()
+            cur.execute(
+                f"""
+SELECT TOP ({limit})
+    line_type, no, description, CONVERT(nvarchar(10), posting_date, 23) AS posting_date
+FROM dbo.UtilesIA_PurchaseHistory
+WHERE vendor_no = ?
+ORDER BY posting_date DESC, id DESC;
+""",
+                vendor_no,
+            )
+            lines = [
+                f"{row.line_type}|{row.no}|{str(row.description).replace('|', '/')}|{row.posting_date or ''}"
+                for row in cur.fetchall()
+            ]
+            meta.update({"source": "sql", "loaded_count": len(lines), "fetch_limit": limit})
+            return lines, meta
+    except Exception as exc:
+        logger.warning("RAG SQL no disponible: %s", exc)
+        meta.update({"source": "sql_error", "error": str(exc)})
+        return [], meta
+
+
 def log_llm_user_prompt_payload(
     user_content: str,
     *,
@@ -275,6 +706,7 @@ class ProcessJsonBody(BaseModel):
     api_url: str = Field(..., description="URL chat completions del LLM")
     model_name: str
     context_length: int = Field(128000, description="n_ctx del modelo")
+    vendor_no: str | None = Field(None, description="Proveedor BC para buscar histórico RAG local")
     purchase_history_lines: list[str] = Field(
         default_factory=list,
         description=(
@@ -282,6 +714,18 @@ class ProcessJsonBody(BaseModel):
             "Item, G_L_Account, …). Ej. G_L_Account|622000010|Compras mercaderías|2025-03-01"
         ),
     )
+
+
+class PurchaseHistoryUpsertBody(BaseModel):
+    vendor_no: str
+    line_type: str
+    no: str
+    description: str
+    vendor_item_no: str | None = ""
+    source_document_type: str | None = ""
+    source_document_no: str | None = ""
+    source_line_no: int | None = None
+    posting_date: str | None = None
 
 
 def _table_to_pipe_rows(table: Any) -> str:
@@ -306,6 +750,10 @@ def _table_to_pipe_rows(table: Any) -> str:
 
 
 _SPANISH_DECIMAL_TOKEN_RE = re.compile(r"^\d+,\d+$")
+_SPANISH_NUMBER_TOKEN_RE = re.compile(
+    r"^-?\d{1,3}(?:\.\d{3})*(?:,\d+)?$|^-?\d+(?:,\d+)?$"
+)
+_PERCENT_TOKEN_RE = re.compile(r"^-?\d+(?:,\d+)?%$")
 
 
 def _cluster_pdf_words_into_lines(words: list[Any], y_tol: float = 6.0) -> list[list[Any]]:
@@ -320,10 +768,139 @@ def _cluster_pdf_words_into_lines(words: list[Any], y_tol: float = 6.0) -> list[
 def _split_vendor_code_and_desc_tokens(left_tokens: list[str]) -> tuple[str, str]:
     if not left_tokens:
         return "", ""
+    if len(left_tokens) > 1 and left_tokens[0].isdigit() and len(left_tokens[0]) <= 4:
+        left_tokens = left_tokens[1:]
+        if not left_tokens:
+            return "", ""
     first = left_tokens[0]
     if first.isdigit() and len(first) >= 5:
         return first, " ".join(left_tokens[1:]).strip()
+    if first.startswith("[") and "]" in first:
+        code = first[1:first.index("]")].strip()
+        if code:
+            return code, " ".join(left_tokens).strip()
     return "", " ".join(left_tokens).strip()
+
+
+def _normalize_spanish_numeric_token(token: str) -> str:
+    """Convierte 1.000,00 / 0,2975 / 40% a numero con punto para el prompt."""
+    s = token.strip().replace("€", "").replace("%", "").replace(" ", "")
+    s = s.replace(".", "").replace(",", ".")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def _spanish_token_to_float(token: str) -> float | None:
+    try:
+        return float(_normalize_spanish_numeric_token(token))
+    except ValueError:
+        return None
+
+
+def _canonical_offer_row_from_right_tokens(right_tokens: list[str]) -> tuple[str, str, str, str, str] | None:
+    """
+    Devuelve cantidad, precio, dto, neto, importe a partir de columnas derechas.
+    Soporta ofertas tipo: Cantidad | Precio | Dto | Neto | Impuestos | Importe.
+    """
+    values: list[tuple[str, str, float]] = []
+    for token in right_tokens:
+        t = token.strip()
+        if _SPANISH_NUMBER_TOKEN_RE.match(t):
+            n = _spanish_token_to_float(t)
+            if n is not None:
+                values.append(("num", t, n))
+        elif _PERCENT_TOKEN_RE.match(t):
+            n = _spanish_token_to_float(t)
+            if n is not None:
+                values.append(("pct", t, n))
+
+    number_positions = [i for i, (kind, _value, _num) in enumerate(values) if kind == "num"]
+    if len(number_positions) < 3:
+        return None
+
+    amount_pos = number_positions[-1]
+    amount_value = values[amount_pos][2]
+
+    def rel(value: float, expected: float) -> float:
+        if expected == 0:
+            return 0.0 if value == 0 else 999999.0
+        return abs(value - expected) / abs(expected)
+
+    best: tuple[float, int, int, int | None, int | None] | None = None
+
+    def consider(qty_pos: int, price_pos: int, dto_pos: int | None, net_pos: int | None, expected: float) -> None:
+        nonlocal best
+        score = rel(expected, amount_value)
+        if score > 0.03:
+            return
+        if best is None or score < best[0]:
+            best = (score, qty_pos, price_pos, dto_pos, net_pos)
+
+    for qty_pos in number_positions:
+        if qty_pos >= amount_pos:
+            continue
+        qty_value = values[qty_pos][2]
+        if qty_value <= 0:
+            continue
+
+        for price_pos in number_positions:
+            if price_pos <= qty_pos or price_pos >= amount_pos:
+                continue
+            price_value = values[price_pos][2]
+            if price_value <= 0:
+                continue
+
+            consider(qty_pos, price_pos, None, None, qty_value * price_value)
+
+            for dto_pos in range(price_pos + 1, amount_pos):
+                dto_value = values[dto_pos][2]
+                if not (0 <= dto_value < 100):
+                    continue
+
+                net_pos = next(
+                    (
+                        i
+                        for i in range(dto_pos + 1, amount_pos)
+                        if values[i][0] == "num"
+                    ),
+                    None,
+                )
+                if net_pos is not None:
+                    consider(qty_pos, price_pos, dto_pos, net_pos, qty_value * values[net_pos][2])
+                consider(qty_pos, price_pos, dto_pos, None, qty_value * price_value * (1 - dto_value / 100))
+
+    if best is not None:
+        _score, qty_pos, price_pos, dto_pos, net_pos = best
+        qty = _normalize_spanish_numeric_token(values[qty_pos][1])
+        price = _normalize_spanish_numeric_token(values[price_pos][1])
+        dto = _normalize_spanish_numeric_token(values[dto_pos][1]) if dto_pos is not None else ""
+        net = _normalize_spanish_numeric_token(values[net_pos][1]) if net_pos is not None else ""
+        amount = _normalize_spanish_numeric_token(values[amount_pos][1])
+        return qty, price, dto, net, amount
+
+    qty_pos = number_positions[0]
+    price_pos = number_positions[1]
+    dto_pos = next(
+        (i for i in range(price_pos + 1, amount_pos) if values[i][0] == "pct"),
+        None,
+    )
+
+    net_pos: int | None = None
+    if dto_pos is not None:
+        net_pos = next(
+            (i for i in range(dto_pos + 1, amount_pos) if values[i][0] == "num"),
+            None,
+        )
+    if net_pos is None and len(number_positions) >= 4:
+        net_pos = number_positions[2]
+
+    qty = _normalize_spanish_numeric_token(values[qty_pos][1])
+    price = _normalize_spanish_numeric_token(values[price_pos][1])
+    dto = _normalize_spanish_numeric_token(values[dto_pos][1]) if dto_pos is not None else ""
+    net = _normalize_spanish_numeric_token(values[net_pos][1]) if net_pos is not None else ""
+    amount = _normalize_spanish_numeric_token(values[amount_pos][1])
+    return qty, price, dto, net, amount
 
 
 def _count_layout_detail_rows(layout_blob: str) -> int:
@@ -341,17 +918,71 @@ def _count_layout_detail_rows(layout_blob: str) -> int:
     return n
 
 
+def _layout_pages_referenced(layout_blob: str) -> set[int]:
+    pages: set[int] = set()
+    for raw in layout_blob.splitlines():
+        m = re.match(r"^\(Pagina\s+(\d+)\)", raw.strip(), re.IGNORECASE)
+        if m:
+            pages.add(int(m.group(1)))
+    return pages
+
+
+def _page_has_table_column_signals(page_text_upper: str) -> bool:
+    return (
+        "IMPORTE" in page_text_upper
+        or "CANTIDAD" in page_text_upper
+        or "CANT." in page_text_upper
+        or "CANT " in page_text_upper
+        or "PRECIO" in page_text_upper
+    )
+
+
+def _page_qualifies_for_table_extraction(
+    page_idx: int, page_text_upper: str, table_session_active: bool
+) -> bool:
+    if not _page_has_table_column_signals(page_text_upper):
+        return False
+    if page_idx == 0:
+        return "IMPORTE" in page_text_upper and (
+            "CANTIDAD" in page_text_upper
+            or "CANT." in page_text_upper
+            or "CANT " in page_text_upper
+        )
+    return table_session_active
+
+
+def _is_table_footer_line(joined_upper: str) -> bool:
+    if "BASE IMPONIBLE" in joined_upper or "BASE IMPOSABLE" in joined_upper:
+        return True
+    if joined_upper.startswith("SUBTOTAL"):
+        return True
+    if joined_upper.startswith("TOTAL") and len(joined_upper) < 48:
+        return True
+    if "IVA " in joined_upper and "%" in joined_upper and len(joined_upper) < 40:
+        return True
+    return False
+
+
+_LAYOUT_TABLE_HEADER_ROW = (
+    "codigo | descripcion | cantidad | precio_unitario | descuento_pct | neto_unitario | importe_linea"
+)
+
+
 def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
     """
-    Facturas taller / albaran donde get_text('text') desordena columnas.
+    Ofertas/facturas/albaranes donde get_text('text') desordena columnas.
     Reconstruye filas usando posiciones X/Y de get_text('words').
     """
     out_rows: list[str] = []
     x_split = float(os.environ.get("UTILESIA_LAYOUT_X_SPLIT", "350"))
+    table_session_active = False
 
     for page_idx, page in enumerate(doc):
         page_text = page.get_text("text")
-        if "Importe" not in page_text or "Cantidad" not in page_text:
+        page_text_upper = page_text.upper()
+        if not _page_qualifies_for_table_extraction(
+            page_idx, page_text_upper, table_session_active
+        ):
             continue
 
         words = page.get_text("words")
@@ -359,26 +990,33 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
             continue
 
         lines = _cluster_pdf_words_into_lines(words, y_tol=6.0)
-        seen_header = False
+        seen_header = table_session_active
         desc_carry: list[str] = []
+        page_header_emitted = False
+
+        if table_session_active:
+            out_rows.append(f"(Pagina {page_idx + 1}) {_LAYOUT_TABLE_HEADER_ROW}")
+            page_header_emitted = True
 
         for line_words in lines:
             sorted_w = sorted(line_words, key=lambda w: float(w[0]))
             joined = " ".join(str(w[4]).strip() for w in sorted_w if str(w[4]).strip())
             if not joined:
                 continue
+            joined_upper = joined.upper()
 
             # Cabecera tabla (encoding PDF puede romper "Codigo"/"Descripcion")
             if (
-                "Importe" in joined
-                and "Cantidad" in joined
-                and ("Precio" in joined or "Unit" in joined)
+                not page_header_emitted
+                and "IMPORTE" in joined_upper
+                and ("CANTIDAD" in joined_upper or "CANT." in joined_upper or "CANT " in joined_upper)
+                and ("PRECIO" in joined_upper or "UNIT" in joined_upper or "U.PR" in joined_upper)
                 and len(joined) < 160
             ):
                 seen_header = True
-                out_rows.append(
-                    f"(Pagina {page_idx + 1}) codigo | descripcion | cantidad | precio_unitario | importe_linea"
-                )
+                table_session_active = True
+                out_rows.append(f"(Pagina {page_idx + 1}) {_LAYOUT_TABLE_HEADER_ROW}")
+                page_header_emitted = True
                 continue
 
             if not seen_header:
@@ -388,8 +1026,10 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
                 break
             if "Mano Obra" in joined and "Recambios" in joined:
                 break
+            if _is_table_footer_line(joined_upper):
+                break
 
-            nums_right: list[str] = []
+            right_tokens: list[str] = []
             left_tokens: list[str] = []
             for w in sorted_w:
                 t = str(w[4]).strip()
@@ -397,18 +1037,20 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
                     continue
                 x = float(w[0])
                 if x >= x_split:
-                    if _SPANISH_DECIMAL_TOKEN_RE.match(t):
-                        nums_right.append(t)
+                    right_tokens.append(t)
                 else:
                     left_tokens.append(t)
 
-            if len(nums_right) >= 3:
-                qty, p_unit, imp_ln = nums_right[-3], nums_right[-2], nums_right[-1]
+            canonical = _canonical_offer_row_from_right_tokens(right_tokens)
+            if canonical:
+                qty, p_unit, dto_pct, net_unit, imp_ln = canonical
                 code, desc_line = _split_vendor_code_and_desc_tokens(left_tokens)
                 prefix = " ".join(desc_carry).strip()
                 desc_carry = []
                 desc = (prefix + " " + desc_line).strip()
-                out_rows.append(f"{code} | {desc} | {qty} | {p_unit} | {imp_ln}")
+                if not code and not desc:
+                    continue
+                out_rows.append(f"{code} | {desc} | {qty} | {p_unit} | {dto_pct} | {net_unit} | {imp_ln}")
             elif seen_header and left_tokens:
                 frag = " ".join(left_tokens).strip()
                 noise = ("Documento", "Fecha", "Marca", "Modelo", "N.I.F", "Recepcionista", "Cod.Cli")
@@ -417,7 +1059,14 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
 
     if len(out_rows) <= 1:
         return ""
-    logger.info("PDF: reconstruidas %s filas por coordenadas (factura taller)", len(out_rows) - 1)
+    detail_rows = _count_layout_detail_rows("\n".join(out_rows))
+    pages_hit = _layout_pages_referenced("\n".join(out_rows))
+    logger.info(
+        "PDF: reconstruidas %s filas por coordenadas en %s pagina(s) de %s",
+        detail_rows,
+        len(pages_hit),
+        len(doc),
+    )
     return "\n".join(out_rows)
 
 
@@ -461,6 +1110,7 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> tuple[str, bool]:
         supplements: list[str] = []
         structured = False
         layout_detail_row_count = 0
+        layout_lines = ""
 
         if os.environ.get("UTILESIA_DISABLE_WORD_LAYOUT", "").strip().lower() not in (
             "1",
@@ -500,6 +1150,8 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> tuple[str, bool]:
                 supplements.append("### TABLAS_PYMUPDF\n\n" + tables_blob)
                 structured = True
 
+        layout_lines_blob = layout_lines if layout_lines else ""
+        layout_pages = _layout_pages_referenced(layout_lines_blob)
         suppress_plain = env_flag_enabled(
             "UTILESIA_SUPPRESS_PLAIN_WITH_LAYOUT", default=True
         ) and (layout_detail_row_count >= 1)
@@ -507,10 +1159,28 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> tuple[str, bool]:
         if supplements:
             joined = "\n\n".join(supplements)
             if suppress_plain:
-                logger.info(
-                    "PDF: omitiendo TEXTO_PLANO (UTILESIA_SUPPRESS_PLAIN_WITH_LAYOUT; %s filas LINEAS_DETALLE)",
-                    layout_detail_row_count,
-                )
+                missing_pages = [
+                    idx + 1
+                    for idx, part in enumerate(plain_parts)
+                    if (idx + 1) not in layout_pages and part and part.strip()
+                ]
+                if missing_pages:
+                    extra_plain = "\n\n".join(
+                        f"### TEXTO_PLANO_PAGINA_{pg}\n\n{plain_parts[pg - 1].strip()}"
+                        for pg in missing_pages
+                    )
+                    joined = joined + "\n\n" + extra_plain
+                    logger.info(
+                        "PDF: LINEAS_DETALLE en paginas %s; anadiendo texto plano de paginas %s",
+                        sorted(layout_pages) if layout_pages else [],
+                        missing_pages,
+                    )
+                else:
+                    logger.info(
+                        "PDF: omitiendo TEXTO_PLANO (UTILESIA_SUPPRESS_PLAIN_WITH_LAYOUT; %s filas, %s paginas)",
+                        layout_detail_row_count,
+                        len(layout_pages),
+                    )
                 return joined, structured
             return (
                 joined
@@ -564,7 +1234,7 @@ def extract_text_from_pdf_ocr(pdf_bytes: bytes) -> str:
     """
     try:
         import pytesseract
-        from PIL import Image
+        from PIL import Image, ImageFilter, ImageOps
     except ImportError as e:
         raise RuntimeError(
             "Faltan dependencias OCR: ejecute pip install pillow pytesseract"
@@ -579,8 +1249,9 @@ def extract_text_from_pdf_ocr(pdf_bytes: bytes) -> str:
     except ImportError:
         TesseractNotFoundError = OSError  # type: ignore[misc,assignment]
 
-    scale = float(os.environ.get("UTILESIA_OCR_SCALE", "2"))
+    scale = float(os.environ.get("UTILESIA_OCR_SCALE", "4"))
     lang = os.environ.get("UTILESIA_OCR_LANG", "spa+eng")
+    tesseract_config = os.environ.get("UTILESIA_OCR_CONFIG", "--psm 6")
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     parts: list[str] = []
@@ -589,8 +1260,9 @@ def extract_text_from_pdf_ocr(pdf_bytes: bytes) -> str:
         for page in doc:
             pix = page.get_pixmap(matrix=mat, alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            img = ImageOps.autocontrast(ImageOps.grayscale(img)).filter(ImageFilter.SHARPEN)
             try:
-                parts.append(pytesseract.image_to_string(img, lang=lang))
+                parts.append(pytesseract.image_to_string(img, lang=lang, config=tesseract_config))
             except TesseractNotFoundError as e:
                 raise RuntimeError(
                     "Tesseract OCR no esta instalado o no se encuentra el ejecutable. "
@@ -604,16 +1276,60 @@ def extract_text_from_pdf_ocr(pdf_bytes: bytes) -> str:
     return "\n\n".join(p.strip() for p in parts if p and p.strip()).strip()
 
 
+def _is_extracted_pdf_text_meaningful(text: str, *, has_structured_prompt: bool) -> bool:
+    """
+    Detecta texto inutil del PDF (p. ej. solo 'SIGN' de firma digital) que no debe
+    impedir el OCR ni enviarse al LLM como documento completo.
+    """
+    if has_structured_prompt and "### LINEAS_DETALLE" in text:
+        return True
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if len(stripped) >= 500:
+        return True
+    upper = stripped.upper()
+    markers = (
+        "CANTIDAD",
+        "IMPORTE",
+        "PRECIO",
+        "ARTICULO",
+        "ARTÍCULO",
+        "DESCRIPCION",
+        "DESCRIPCIÓN",
+        "NETO",
+        "SUBTOTAL",
+        " PRESUPUESTO",
+        " ALBARAN",
+        " UM ",
+        " PZ ",
+    )
+    hit = sum(1 for m in markers if m in upper)
+    if hit >= 2:
+        return True
+    if len(stripped) < 120:
+        return False
+    return hit >= 1
+
+
 def extract_text_from_pdf_with_optional_ocr(pdf_bytes: bytes) -> tuple[str, bool, bool]:
     """
     Devuelve (texto, usó_ocr, incluye_bloques_tabla_para_prompt).
     OCR no combina con detección de tablas (solo texto OCR).
     """
     text, used_tables = extract_text_from_pdf(pdf_bytes)
-    if text.strip():
+    if _is_extracted_pdf_text_meaningful(text, has_structured_prompt=used_tables):
         return text, False, used_tables
     if _ocr_disabled():
-        return "", False, False
+        logger.warning(
+            "Texto PDF insuficiente (%s chars) y OCR desactivado (UTILESIA_DISABLE_OCR)",
+            len(text.strip()),
+        )
+        return text.strip(), False, used_tables
+    logger.info(
+        "Texto PDF insuficiente para extraccion (%s chars); aplicando OCR",
+        len(text.strip()),
+    )
     ocr_text = extract_text_from_pdf_ocr(pdf_bytes)
     return ocr_text, True, False
 
@@ -734,6 +1450,96 @@ def repair_european_commas_in_numeric_fields(text: str) -> str:
     return out
 
 
+_JSON_STRING_KEYS_INNER_QUOTE_REPAIR = ("description", "descripcion")
+_NEXT_JSON_KEY_AFTER_STRING_RE = re.compile(r'^\s*,\s*"(?:[^"\\]|\\.)+"\s*:')
+
+
+def _json_value_terminator_after_quote(rest: str) -> bool:
+    """True si la comilla cierra el valor string (siguiente clave JSON u fin de objeto)."""
+    if not rest:
+        return True
+    if rest[0] in ",}]":
+        return True
+    return bool(_NEXT_JSON_KEY_AFTER_STRING_RE.match(rest))
+
+
+def _repair_json_string_field_inner_quotes(text: str, field_key: str) -> str:
+    """
+    Escapa comillas dobles internas en valores string (p. ej. pulgadas 1/2" x 3/4").
+    Solo actua sobre claves conocidas para no tocar el resto del documento.
+    """
+    marker = f'"{field_key}"'
+    out: list[str] = []
+    i = 0
+    key_len = len(marker)
+
+    while i < len(text):
+        idx = text.find(marker, i)
+        if idx < 0:
+            out.append(text[i:])
+            break
+
+        out.append(text[i:idx])
+        j = idx + key_len
+        while j < len(text) and text[j] in " \t\n\r":
+            j += 1
+        if j >= len(text) or text[j] != ":":
+            out.append(text[idx:j])
+            i = j
+            continue
+        j += 1
+        while j < len(text) and text[j] in " \t\n\r":
+            j += 1
+        if j >= len(text) or text[j] != '"':
+            out.append(text[idx:j])
+            i = j
+            continue
+
+        value_start = j + 1
+        k = value_start
+        value_parts: list[str] = []
+        while k < len(text):
+            ch = text[k]
+            if ch == "\\" and k + 1 < len(text):
+                value_parts.append(text[k : k + 2])
+                k += 2
+                continue
+            if ch == '"':
+                rest = text[k + 1 :]
+                if _json_value_terminator_after_quote(rest):
+                    out.append(text[idx : value_start])
+                    out.append("".join(value_parts))
+                    out.append('"')
+                    i = k + 1
+                    break
+                value_parts.append('\\"')
+                k += 1
+                continue
+            value_parts.append(ch)
+            k += 1
+        else:
+            out.append(text[idx:])
+            i = len(text)
+
+    return "".join(out)
+
+
+def repair_unescaped_quotes_in_json_string_fields(text: str) -> str:
+    """
+    Repara comillas dobles sin escapar dentro de description/descripcion.
+    UTILESIA_REPAIR_JSON_INNER_QUOTES=0 — desactivar.
+    """
+    if not env_flag_enabled("UTILESIA_REPAIR_JSON_INNER_QUOTES", default=True):
+        return text
+    out = text
+    for key in _JSON_STRING_KEYS_INNER_QUOTE_REPAIR:
+        fixed = _repair_json_string_field_inner_quotes(out, key)
+        if fixed != out:
+            logger.info("JSON: comillas internas escapadas en campo %s", key)
+            out = fixed
+    return out
+
+
 def repair_json_trailing_commas(text: str) -> str:
     """Quita comas finales antes de ] o } (JSON estricto)."""
     t = text
@@ -746,14 +1552,16 @@ def repair_json_trailing_commas(text: str) -> str:
     return t
 
 
-def salvage_partial_json_array_raw_decode(text: str) -> str | None:
+def salvage_partial_json_array_raw_decode(text: str) -> tuple[str | None, bool]:
     """
-    Recupera objetos JSON completos cuando la respuesta se corto a mitad del array
-    (p.ej. vendorItemNo sin cerrar comilla).
+    Recupera objetos JSON completos cuando la respuesta se corto a mitad del array.
+
+    Devuelve (json_serializado, es_parcial). es_parcial=True si quedan datos sin parsear
+    tras el ultimo objeto valido (no debe importarse en BC como JSON completo).
     """
     s = text.strip()
     if not s.startswith("["):
-        return None
+        return None, False
     dec = json.JSONDecoder()
     idx = 1
     items: list[Any] = []
@@ -769,12 +1577,17 @@ def salvage_partial_json_array_raw_decode(text: str) -> str | None:
         items.append(obj)
         idx = end
     if not items:
-        return None
-    logger.warning(
-        "JSON del LLM incompleto: se devolvieron %s objetos validos (resto truncado)",
-        len(items),
-    )
-    return json.dumps(items, ensure_ascii=False)
+        return None, False
+
+    remaining = s[idx:].strip()
+    is_partial = bool(remaining) and not remaining.startswith("]")
+    if is_partial:
+        logger.warning(
+            "JSON del LLM incompleto: %s objetos validos; resto no parseable (%s chars)",
+            len(items),
+            len(remaining),
+        )
+    return json.dumps(items, ensure_ascii=False), is_partial
 
 
 def salvage_truncated_json_array(text: str) -> str | None:
@@ -836,13 +1649,205 @@ def _parse_optional_float(v: Any) -> float | None:
     return None
 
 
+def _relative_difference(value: float, expected: float) -> float:
+    if expected == 0:
+        return 0.0 if value == 0 else 999999.0
+    return abs(value - expected) / abs(expected)
+
+
+def _nice_quantity_candidate(value: float) -> float | None:
+    """Devuelve una cantidad limpia si el cálculo importe/precio cae cerca de una cantidad normal."""
+    if value <= 0:
+        return None
+
+    rounded_int = round(value)
+    if abs(value - rounded_int) <= 0.03:
+        return float(rounded_int)
+
+    rounded_2 = round(value, 2)
+    if abs(value - rounded_2) <= 0.005:
+        return rounded_2
+
+    return None
+
+
+def _line_amount_from_quantity(qty: float, unit_cost: float) -> float:
+    return qty * unit_cost
+
+
+def _unit_cost_candidates_for_quantity_repair(obj: dict[str, Any]) -> list[float]:
+    candidates: list[float] = []
+    net = _parse_optional_float(obj.get("netUnitPrice"))
+    lst = _parse_optional_float(obj.get("listUnitPrice"))
+    direct = _parse_optional_float(obj.get("directUnitCost"))
+    doc_dto = _parse_optional_float(obj.get("documentDiscountPct"))
+    line_dto = _parse_optional_float(obj.get("lineDiscountPct"))
+
+    if net is not None and net > 0:
+        candidates.append(net)
+    if lst is not None and lst > 0:
+        if doc_dto is not None and 0 <= doc_dto < 100:
+            candidates.append(lst * (1 - doc_dto / 100))
+        candidates.append(lst)
+    if direct is not None and direct > 0:
+        if line_dto is not None and 0 <= line_dto < 100:
+            candidates.append(direct * (1 - line_dto / 100))
+        candidates.append(direct)
+
+    deduped: list[float] = []
+    for candidate in candidates:
+        if candidate <= 0:
+            continue
+        if not any(_relative_difference(candidate, prev) <= 0.0001 for prev in deduped):
+            deduped.append(candidate)
+    return deduped
+
+
+def repair_quantity_from_amount_and_unit_prices(data: Any) -> Any:
+    """
+    Corrige cantidades OCR/LLM si el importe y los precios unitarios demuestran otra cantidad.
+
+    Caso real: el OCR lee "1" como "4". Si lineAmount=precio_unitario, la cantidad
+    correcta es 1 aunque el modelo haya devuelto quantity=4.
+    """
+    if not env_flag_enabled("UTILESIA_REPAIR_QUANTITY_FROM_AMOUNT", default=False):
+        return data
+
+    if isinstance(data, list):
+        return [repair_quantity_from_amount_and_unit_prices(x) for x in data]
+    if not isinstance(data, dict):
+        return data
+
+    obj = data
+    qty = _parse_optional_float(obj.get("quantity"))
+    amount = _parse_optional_float(obj.get("lineAmount"))
+    if qty is None or qty <= 0 or amount is None or amount <= 0:
+        return obj
+
+    best_qty: float | None = None
+    best_diff = 999999.0
+    for unit_cost in _unit_cost_candidates_for_quantity_repair(obj):
+        current_diff = _relative_difference(_line_amount_from_quantity(qty, unit_cost), amount)
+        if current_diff <= 0.03:
+            return obj
+
+        candidate_raw = amount / unit_cost
+        candidate_qty = _nice_quantity_candidate(candidate_raw)
+        if candidate_qty is None:
+            continue
+
+        candidate_diff = _relative_difference(_line_amount_from_quantity(candidate_qty, unit_cost), amount)
+        if candidate_diff < best_diff:
+            best_diff = candidate_diff
+            best_qty = candidate_qty
+
+    if best_qty is not None and best_diff <= 0.03:
+        logger.info(
+            "Cantidad corregida por coherencia importe/precio: %s -> %s (importe=%s)",
+            qty,
+            best_qty,
+            amount,
+        )
+        obj["quantity"] = int(best_qty) if abs(best_qty - round(best_qty)) < 1e-9 else round(best_qty, 5)
+
+    return obj
+
+
+def _description_quantity_candidates(description: Any) -> list[float]:
+    if not isinstance(description, str) or not description.strip():
+        return []
+
+    matches = list(
+        re.finditer(
+            r"(?<!\w)-?\d{1,3}(?:\.\d{3})*(?:,\d+)?(?!\w)|(?<!\w)-?\d+(?:[,.]\d+)?(?!\w)",
+            description,
+        )
+    )
+    candidates: list[float] = []
+    for match in reversed(matches):
+        value = _spanish_token_to_float(match.group(0))
+        if value is None or value <= 0:
+            continue
+        if any(_relative_difference(value, previous) <= 0.0001 for previous in candidates):
+            continue
+        candidates.append(value)
+        if len(candidates) >= 4:
+            break
+    return candidates
+
+
+def _strip_shifted_quantity_tail(description: str) -> str:
+    cleaned = re.sub(r"\s+-?\d+(?:[.,]\d+)?(?:\s+-?\d+)?\s*$", "", description).strip()
+    return cleaned or description
+
+
+def repair_shifted_quote_columns_from_description(data: Any) -> Any:
+    """
+    Corrige salidas donde el LLM desplaza columnas:
+    quantity = precio unitario y precio/coste = descuento.
+    """
+    if not env_flag_enabled("UTILESIA_REPAIR_SHIFTED_QUOTE_COLUMNS", default=True):
+        return data
+
+    if isinstance(data, list):
+        return [repair_shifted_quote_columns_from_description(x) for x in data]
+    if not isinstance(data, dict):
+        return data
+
+    obj = data
+    current_qty = _parse_optional_float(obj.get("quantity"))
+    amount = _parse_optional_float(obj.get("lineAmount"))
+    if current_qty is None or current_qty <= 0 or amount is None or amount <= 0:
+        return obj
+
+    discount = next(
+        (
+            value
+            for value in (
+                _parse_optional_float(obj.get("directUnitCost")),
+                _parse_optional_float(obj.get("listUnitPrice")),
+                _parse_optional_float(obj.get("netUnitPrice")),
+                _parse_optional_float(obj.get("lineDiscountPct")),
+            )
+            if value is not None and 0 <= value < 100
+        ),
+        None,
+    )
+    if discount is None:
+        return obj
+
+    for candidate_qty in _description_quantity_candidates(obj.get("description")):
+        expected = candidate_qty * current_qty * (1 - discount / 100)
+        if _relative_difference(expected, amount) > 0.025:
+            continue
+
+        logger.info(
+            "Columnas desplazadas corregidas: quantity=%s -> %s, unit_cost=%s, dto=%s",
+            current_qty,
+            candidate_qty,
+            current_qty,
+            discount,
+        )
+        obj["quantity"] = int(candidate_qty) if abs(candidate_qty - round(candidate_qty)) < 1e-9 else round(candidate_qty, 5)
+        obj["listUnitPrice"] = round(current_qty, 5)
+        obj["netUnitPrice"] = 0
+        obj["documentDiscountPct"] = round(discount, 5)
+        obj["directUnitCost"] = round(current_qty * (1 - discount / 100), 5)
+        obj["lineDiscountPct"] = round(discount, 5)
+        if isinstance(obj.get("description"), str):
+            obj["description"] = _strip_shifted_quantity_tail(obj["description"])
+        return obj
+
+    return obj
+
+
 def derive_bc_fields_from_extended_columns(data: Any) -> Any:
     """
     Ajusta directUnitCost y lineDiscountPct desde columnas extendidas del PDF.
 
     UTILESIA_DERIVE_BC_FROM_EXTENDED=0 — no modificar (solo lo que devolvió el LLM).
-    Por defecto: si netUnitPrice > 0 → directUnitCost = neto, lineDiscountPct = 0;
-    si no hay neto pero listUnitPrice > 0 → directUnitCost = lista, lineDiscountPct desde documentDiscountPct o lineDiscountPct previo.
+    Con AiBc en "Neto = Precio + Descuento", si hay dto explícito y precio lista,
+    enviamos coste neto; AiBc lo convierte a precio bruto + descuento.
     """
     off = os.environ.get("UTILESIA_DERIVE_BC_FROM_EXTENDED", "1").strip().lower()
     if off in ("0", "false", "no", "off"):
@@ -860,17 +1865,24 @@ def derive_bc_fields_from_extended_columns(data: Any) -> Any:
     doc_num = _parse_optional_float(doc_explicit) if has_doc_key else None
     fallback_dto = _parse_optional_float(obj.get("lineDiscountPct"))
 
-    if net is not None and net > 0:
+    dto_apply = round(doc_num if doc_num is not None else (fallback_dto or 0), 5)
+    if (lst is not None and lst > 0) and (0 < dto_apply < 100):
+        expected_net = lst * (1 - dto_apply / 100)
+        if net is not None and net > 0 and _relative_difference(net, expected_net) <= 0.03:
+            obj["directUnitCost"] = round(net, 5)
+        else:
+            obj["directUnitCost"] = round(expected_net, 5)
+        obj["lineDiscountPct"] = dto_apply
+        if not has_doc_key and fallback_dto is not None:
+            obj["documentDiscountPct"] = round(fallback_dto, 5)
+    elif net is not None and net > 0:
         obj["directUnitCost"] = round(net, 5)
         obj["lineDiscountPct"] = 0
         if not has_doc_key and fallback_dto is not None:
             obj["documentDiscountPct"] = round(fallback_dto, 5)
     elif lst is not None and lst > 0:
-        dto_apply = round(doc_num if doc_num is not None else (fallback_dto or 0), 5)
         obj["directUnitCost"] = round(lst, 5)
         obj["lineDiscountPct"] = dto_apply
-        if not has_doc_key and fallback_dto is not None:
-            obj["documentDiscountPct"] = round(fallback_dto, 5)
 
     return obj
 
@@ -913,40 +1925,98 @@ def canonicalize_line_items_for_bc(data: Any) -> Any:
     return data
 
 
-def normalize_assistant_json_text(raw: str) -> tuple[str, bool, bool]:
+def _canonicalize_parsed_line_items(parsed: Any) -> Any:
+    parsed = repair_shifted_quote_columns_from_description(parsed)
+    parsed = repair_quantity_from_amount_and_unit_prices(parsed)
+    parsed = canonicalize_line_items_for_bc(parsed)
+    parsed = repair_shifted_quote_columns_from_description(parsed)
+    parsed = derive_bc_fields_from_extended_columns(parsed)
+    parsed = repair_quantity_from_amount_and_unit_prices(parsed)
+    parsed = canonicalize_line_items_for_bc(parsed)
+    return parsed
+
+
+def _try_parse_line_items_array(candidate: str) -> tuple[str | None, int]:
+    """Parsea un array JSON de lineas; devuelve (json_canonico, num_lineas) o (None, 0)."""
+    if not candidate.strip():
+        return None, 0
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None, 0
+    if not isinstance(parsed, list):
+        return None, 0
+    parsed = _canonicalize_parsed_line_items(parsed)
+    return json.dumps(parsed, ensure_ascii=False), len(parsed)
+
+
+def _json_source_still_has_unparsed_tail(source_text: str) -> bool:
+    """True si el texto original del LLM tiene objetos validos pero el array no termino bien."""
+    _, is_partial = salvage_partial_json_array_raw_decode(source_text)
+    return is_partial
+
+
+def _finalize_line_items_json(
+    canon: str,
+    source_text: str,
+    repaired_flag: bool,
+) -> tuple[str, bool, bool, bool]:
     """
-    Devuelve (texto_para_cliente, json_parseable, se_aplico_reparacion).
-    Si tras reparaciones es JSON valido, re-serializa con json.dumps para formato estable.
+    Marca assistant_json_ok=false si el array original estaba truncado aunque
+    salvage_truncated hubiera cerrado un subconjunto valido.
+    """
+    if _json_source_still_has_unparsed_tail(source_text):
+        n = len(json.loads(canon))
+        logger.warning(
+            "JSON truncado detectado tras reparacion: %s lineas en assistant_text, "
+            "assistant_json_ok=false",
+            n,
+        )
+        return canon, False, True, True
+    return canon, True, repaired_flag, False
+
+
+def normalize_assistant_json_text(raw: str) -> tuple[str, bool, bool, bool]:
+    """
+    Devuelve (texto_para_cliente, json_parseable, se_aplico_reparacion, json_parcial_truncado).
+
+    json_parseable=False si solo hubo recuperacion parcial del array (BC no debe importar).
     """
     raw_stripped = raw.strip()
     stripped = strip_llm_markdown_fence(raw)
-    repaired = repair_european_commas_in_numeric_fields(stripped)
+    quote_repaired = repair_unescaped_quotes_in_json_string_fields(stripped)
+    repaired = repair_european_commas_in_numeric_fields(quote_repaired)
     repaired = repair_json_trailing_commas(repaired)
-    repaired_flag = raw_stripped != stripped or stripped != repaired
+    repaired_flag = (
+        raw_stripped != stripped
+        or stripped != quote_repaired
+        or quote_repaired != repaired
+    )
 
-    candidates: list[str] = [repaired, stripped, raw_stripped]
-    partial_ok = salvage_partial_json_array_raw_decode(repaired)
-    if partial_ok:
-        candidates.insert(0, partial_ok)
-        repaired_flag = True
+    for candidate in (repaired, quote_repaired, stripped, raw_stripped):
+        canon, n = _try_parse_line_items_array(candidate)
+        if canon is not None and n > 0:
+            return _finalize_line_items_json(canon, repaired, repaired_flag)
+
     salvaged = salvage_truncated_json_array(repaired)
     if salvaged:
-        candidates.insert(0, salvaged)
-        repaired_flag = True
+        canon, n = _try_parse_line_items_array(salvaged)
+        if canon is not None and n > 0:
+            return _finalize_line_items_json(canon, repaired, True)
 
-    for candidate in candidates:
-        if not candidate.strip():
-            continue
-        try:
-            parsed = json.loads(candidate)
-            parsed = canonicalize_line_items_for_bc(parsed)
-            parsed = derive_bc_fields_from_extended_columns(parsed)
-            canon = json.dumps(parsed, ensure_ascii=False)
-            return canon, True, repaired_flag
-        except json.JSONDecodeError:
-            continue
+    partial_json, is_partial = salvage_partial_json_array_raw_decode(repaired)
+    if partial_json:
+        canon, n = _try_parse_line_items_array(partial_json)
+        if canon is not None and n > 0:
+            if is_partial:
+                logger.warning(
+                    "JSON parcial devuelto con assistant_json_ok=false (%s lineas recuperadas)",
+                    n,
+                )
+                return canon, False, True, True
+            return canon, True, True, False
 
-    return repaired, False, repaired_flag
+    return repaired, False, repaired_flag, False
 
 
 def parse_assistant_content(response_json: dict[str, Any]) -> str:
@@ -971,6 +2041,7 @@ async def run_pipeline(
     model_name: str,
     context_length: int,
     purchase_history_lines: list[str] | None = None,
+    vendor_no: str | None = None,
 ) -> dict[str, Any]:
     if not pdf_bytes:
         raise HTTPException(400, "PDF vacío")
@@ -1010,7 +2081,16 @@ async def run_pipeline(
             )
         raise HTTPException(422, hint)
 
-    hist_lines = list(purchase_history_lines or [])
+    fallback_hist_lines = list(purchase_history_lines or [])
+    sql_hist_lines, sql_rag_meta = load_sql_purchase_history_lines((vendor_no or "").strip())
+    source_hist_lines = sql_hist_lines if sql_hist_lines else fallback_hist_lines
+
+    hist_lines, rag_meta = select_relevant_purchase_history(
+        extracted,
+        source_hist_lines,
+    )
+    rag_meta["input_source"] = sql_rag_meta.get("source") if sql_hist_lines else "request_payload"
+    rag_meta["sql"] = sql_rag_meta
     hist_joined = "\n".join(x.strip() for x in hist_lines if x and str(x).strip())
     reserve_chars = len(hist_joined) + (900 if hist_joined else 0)
 
@@ -1042,21 +2122,28 @@ async def run_pipeline(
         raise HTTPException(502, f"No se pudo conectar al LLM: {e}") from e
 
     assistant_raw = parse_assistant_content(raw)
-    assistant_text, assistant_json_ok, assistant_json_repaired = normalize_assistant_json_text(
-        assistant_raw
+    assistant_text, assistant_json_ok, assistant_json_repaired, assistant_json_partial = (
+        normalize_assistant_json_text(assistant_raw)
     )
     if not assistant_json_ok:
-        logger.warning(
-            "Respuesta del LLM no es JSON parseable tras reparar comas/cercado markdown "
-            "(primeros 240 chars): %s",
-            assistant_text[:240],
-        )
+        if assistant_json_partial:
+            logger.warning(
+                "Respuesta LLM JSON incompleta (parcial); BC debe rechazar importacion. "
+                "Lineas recuperadas en assistant_text: revise log previo."
+            )
+        else:
+            logger.warning(
+                "Respuesta del LLM no es JSON parseable tras reparar comas/cercado markdown "
+                "(primeros 240 chars): %s",
+                assistant_text[:240],
+            )
 
     return {
         "success": True,
         "assistant_text": assistant_text,
         "assistant_json_ok": assistant_json_ok,
         "assistant_json_repaired": assistant_json_repaired,
+        "assistant_json_partial": assistant_json_partial,
         "extracted_char_count": len(extracted),
         "sent_char_count": len(user_content),
         "truncated": was_truncated,
@@ -1065,6 +2152,8 @@ async def run_pipeline(
         "ocr_used": ocr_used,
         "pdf_table_sections_in_prompt": pdf_table_sections_in_prompt,
         "purchase_history_line_count": len(hist_lines),
+        "purchase_history_original_line_count": rag_meta.get("original_count", len(hist_lines)),
+        "rag_history": rag_meta,
     }
 
 
@@ -1081,6 +2170,13 @@ async def settings():
         "env_file_loaded": _UTILESIA_ENV_SOURCE,
         "log_llm_user_prompt": env_flag_enabled("UTILESIA_LOG_LLM_USER_PROMPT", default=False),
         "log_llm_prompt_max_chars": os.environ.get("UTILESIA_LOG_LLM_PROMPT_MAX_CHARS", "12000"),
+        "rag_history_enabled": env_flag_enabled("UTILESIA_RAG_HISTORY", default=False),
+        "rag_history_top_k": os.environ.get("UTILESIA_RAG_HISTORY_TOP_K", "40"),
+        "rag_history_keep_common": os.environ.get("UTILESIA_RAG_HISTORY_KEEP_COMMON", "8"),
+        "rag_sql_enabled": sql_rag_enabled(),
+        "rag_sql_has_connection_string": bool(sql_connection_string()),
+        "rag_sql_min_rows": sql_history_min_rows(),
+        "rag_sql_fetch_limit": sql_history_fetch_limit(),
         "suppress_plain_pdf_with_layout": env_flag_enabled(
             "UTILESIA_SUPPRESS_PLAIN_WITH_LAYOUT", default=True
         ),
@@ -1115,6 +2211,7 @@ async def process_json(body: ProcessJsonBody):
         body.model_name.strip(),
         body.context_length,
         body.purchase_history_lines,
+        body.vendor_no,
     )
     return JSONResponse(result)
 
@@ -1133,8 +2230,29 @@ async def process_json_legacy_double_path(body: ProcessJsonBody):
         body.model_name.strip(),
         body.context_length,
         body.purchase_history_lines,
+        body.vendor_no,
     )
     return JSONResponse(result)
+
+
+@app.post("/history/upsert")
+async def history_upsert(body: PurchaseHistoryUpsertBody):
+    """Inserta/actualiza una línea histórica de BC en el RAG SQL local."""
+    try:
+        result = upsert_sql_purchase_history(body)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Error en /history/upsert")
+        raise HTTPException(500, f"No se pudo guardar histórico SQL: {e}") from e
+    return JSONResponse(result)
+
+
+@app.get("/history/stats/{vendor_no}")
+async def history_stats(vendor_no: str):
+    """Diagnóstico simple del histórico SQL disponible por proveedor."""
+    _lines, meta = load_sql_purchase_history_lines(vendor_no)
+    return JSONResponse(meta)
 
 
 @app.post("/process")
@@ -1151,7 +2269,7 @@ async def process(
         raise HTTPException(400, "Se espera un fichero .pdf")
 
     pdf_bytes = await file.read()
-    result = await run_pipeline(pdf_bytes, api_url, model_name, context_length, [])
+    result = await run_pipeline(pdf_bytes, api_url, model_name, context_length, [], None)
     return JSONResponse(result)
 
 

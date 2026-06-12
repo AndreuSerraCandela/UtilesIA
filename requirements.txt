@@ -5,3 +5,4 @@ pymupdf>=1.23.0
 python-multipart>=0.0.6
 pillow>=10.0.0
 pytesseract>=0.3.10
+pyodbc>=5.0.0
