@@ -27,7 +27,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Cambiad si comprobáis que el servidor cargó el código actual (útil si POST /process-json da 404).
-APP_BUILD = "2026-06-10-pdf-multipage-layout"
+APP_BUILD = "2026-12-14-balaguer-qty-dedupe"
 
 # Ruta del fichero utilesia.env aplicado al arrancar (solo lectura para /settings).
 _UTILESIA_ENV_SOURCE: str | None = None
@@ -903,6 +903,22 @@ def _canonical_offer_row_from_right_tokens(right_tokens: list[str]) -> tuple[str
     return qty, price, dto, net, amount
 
 
+def _append_desc_fragment_to_last_layout_row(out_rows: list[str], fragment: str) -> bool:
+    """Une un resto de descripción a la fila anterior (el texto sigue debajo de sus importes)."""
+    if not out_rows:
+        return False
+    last = out_rows[-1]
+    if last.startswith("(Pagina") or "codigo | descripcion" in last:
+        return False
+    parts = last.split(" | ")
+    if len(parts) < 7:
+        return False
+    desc = parts[1].strip()
+    parts[1] = f"{desc} {fragment}".strip() if desc else fragment
+    out_rows[-1] = " | ".join(parts)
+    return True
+
+
 def _count_layout_detail_rows(layout_blob: str) -> int:
     """Cuenta filas codigo|descripcion|cantidad|... en el bloque LINEAS_DETALLE (sin cabeceras marcadoras)."""
     n = 0
@@ -916,6 +932,58 @@ def _count_layout_detail_rows(layout_blob: str) -> int:
         if len(parts) >= 5:
             n += 1
     return n
+
+
+def _estimate_plain_detail_row_count(plain: str) -> int:
+    """Heuristica: lineas con descuento % o codigos de articulo en texto plano del PDF."""
+    if not plain.strip():
+        return 0
+    pct_hits = len(re.findall(r"\d{1,2}[.,]\d{2}\s*%", plain))
+    if pct_hits >= 2:
+        return pct_hits
+    art_codes = len(re.findall(r"(?m)^\s*\d{4,6}\s*$", plain))
+    return art_codes
+
+
+def _layout_row_looks_like_header_junk(layout_blob: str) -> bool:
+    """Filas que en realidad son cabecera/pie mezclados (p. ej. telefono 971 parseado como cantidad)."""
+    markers = (
+        "HTTP://",
+        "HTTPS://",
+        "Nº PEDIDO",
+        "NIF",
+        "CLIENTE:",
+        "OBRA:",
+        "WWW.",
+        "ALMACENES FEMENIAS",
+    )
+    for raw in layout_blob.splitlines():
+        s = raw.strip()
+        if not s or "codigo | descripcion" in s or s.startswith("(Pagina"):
+            continue
+        parts = [p.strip() for p in s.split("|")]
+        if len(parts) < 5:
+            continue
+        code = parts[0].upper()
+        desc = parts[1].upper()
+        if any(m in desc for m in markers):
+            return True
+        if not code and len(desc) > 100:
+            return True
+    return False
+
+
+def _layout_detail_seems_incomplete(
+    layout_row_count: int, layout_blob: str, plain: str
+) -> bool:
+    if layout_row_count <= 0:
+        return True
+    if _layout_row_looks_like_header_junk(layout_blob):
+        return True
+    estimated_plain = _estimate_plain_detail_row_count(plain)
+    if estimated_plain >= 3 and layout_row_count < max(2, int(estimated_plain * 0.5)):
+        return True
+    return False
 
 
 def _layout_pages_referenced(layout_blob: str) -> set[int]:
@@ -975,6 +1043,7 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
     """
     out_rows: list[str] = []
     x_split = float(os.environ.get("UTILESIA_LAYOUT_X_SPLIT", "350"))
+    row_x_split = x_split
     table_session_active = False
 
     for page_idx, page in enumerate(doc):
@@ -1015,6 +1084,11 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
             ):
                 seen_header = True
                 table_session_active = True
+                for hw in sorted_w:
+                    ht = str(hw[4]).strip().upper()
+                    if ht.startswith("CANT"):
+                        row_x_split = max(0.0, float(hw[0]) - 6.0)
+                        break
                 out_rows.append(f"(Pagina {page_idx + 1}) {_LAYOUT_TABLE_HEADER_ROW}")
                 page_header_emitted = True
                 continue
@@ -1036,7 +1110,7 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
                 if not t:
                     continue
                 x = float(w[0])
-                if x >= x_split:
+                if x >= row_x_split:
                     right_tokens.append(t)
                 else:
                     left_tokens.append(t)
@@ -1054,8 +1128,16 @@ def _extract_factura_taller_lines_from_words(doc: fitz.Document) -> str:
             elif seen_header and left_tokens:
                 frag = " ".join(left_tokens).strip()
                 noise = ("Documento", "Fecha", "Marca", "Modelo", "N.I.F", "Recepcionista", "Cod.Cli")
-                if frag and not any(frag.startswith(p) for p in noise):
-                    desc_carry.append(frag)
+                if not frag or any(frag.startswith(p) for p in noise):
+                    continue
+                frag_upper = frag.upper()
+                if any(k in frag_upper for k in ("IMPORTE", "BASE IMPONIBLE", "SUBTOTAL", "TOTAL", "IVA")):
+                    break
+                if frag.isupper() and not any(ch.isdigit() for ch in frag):
+                    continue
+                if _append_desc_fragment_to_last_layout_row(out_rows, frag):
+                    continue
+                desc_carry.append(frag)
 
     if len(out_rows) <= 1:
         return ""
@@ -1121,7 +1203,19 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> tuple[str, bool]:
             layout_lines = _extract_factura_taller_lines_from_words(doc)
             if layout_lines:
                 layout_detail_row_count = _count_layout_detail_rows(layout_lines)
-                if layout_detail_row_count >= 1:
+                layout_unreliable = _layout_detail_seems_incomplete(
+                    layout_detail_row_count, layout_lines, plain
+                )
+                if layout_unreliable:
+                    logger.warning(
+                        "PDF: descartando LINEAS_DETALLE por coordenadas (%s filas; ~%s en texto plano); "
+                        "se usa TEXTO_PLANO",
+                        layout_detail_row_count,
+                        _estimate_plain_detail_row_count(plain),
+                    )
+                    layout_lines = ""
+                    layout_detail_row_count = 0
+                elif layout_detail_row_count >= 1:
                     layout_header = (
                         "### LINEAS_DETALLE_ALINEADAS_POR_COORDENADAS\n"
                         f"(DETALLE_CANONICO: {layout_detail_row_count} filas codigo|descripcion|cantidad|precio|importe. "
@@ -1129,14 +1223,16 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> tuple[str, bool]:
                         "Descripcion multilinea en el PDF: aqui ya fusionada en una fila; "
                         "prohibido duplicar filas ni volver a importar el listado desde texto plano.)\n\n"
                     )
+                    supplements.append(layout_header + layout_lines)
+                    structured = True
                 else:
                     layout_header = (
                         "### LINEAS_DETALLE_ALINEADAS_POR_COORDENADAS\n"
                         "(Reconstruccion por posicion en el PDF; priorizar sobre texto plano para codigo, "
                         "descripcion, cantidad, precio unitario e importe de linea)\n\n"
                     )
-                supplements.append(layout_header + layout_lines)
-                structured = True
+                    supplements.append(layout_header + layout_lines)
+                    structured = True
 
         tables_on = os.environ.get("UTILESIA_ENABLE_TABLE_EXTRACTION", "").strip().lower() in (
             "1",
@@ -2157,6 +2253,177 @@ async def run_pipeline(
     }
 
 
+class SettlementLineIn(BaseModel):
+    entry_no: int
+    document_no: str = ""
+    remaining_amount: float
+    description: str = ""
+    posting_date: str = ""
+    due_date: str = ""
+
+
+class SettlementMatchBody(BaseModel):
+    target_amount: float
+    tolerance: float = Field(default=0.01, ge=0)
+    max_results: int = Field(default=1, ge=1, le=10)
+    max_lines: int = Field(default=80, ge=1, le=200)
+    use_llm: bool = False
+    api_url: str = ""
+    model_name: str = ""
+    context: str = ""
+    lines: list[SettlementLineIn]
+
+
+def _amount_to_cents(amount: float) -> int:
+    return int(round(float(amount) * 100))
+
+
+def _line_age_key(line: SettlementLineIn) -> tuple[str, str, int]:
+    due = line.due_date.strip() or line.posting_date.strip() or "9999-12-31"
+    posting = line.posting_date.strip() or due
+    return (due, posting, line.entry_no)
+
+
+def _combo_fifo_rank(combo: dict[str, Any], line_map: dict[int, SettlementLineIn]) -> tuple:
+    return tuple(
+        sorted(
+            _line_age_key(line_map[entry_no])
+            for entry_no in combo["selected_entry_nos"]
+            if entry_no in line_map
+        )
+    )
+
+
+def _find_subset_combinations(
+    lines: list[SettlementLineIn],
+    target_cents: int,
+    tolerance_cents: int,
+    max_results: int,
+) -> list[dict[str, Any]]:
+    if not lines:
+        return []
+
+    line_map = {line.entry_no: line for line in lines}
+    items = [
+        (line.entry_no, _amount_to_cents(line.remaining_amount), _line_age_key(line))
+        for line in lines
+    ]
+    # Explorar primero facturas más antiguas; desempate por importe mayor (mejor poda).
+    items.sort(key=lambda item: (item[2], -abs(item[1])))
+
+    suffix_max: list[int] = [0] * (len(items) + 1)
+    suffix_min: list[int] = [0] * (len(items) + 1)
+    for idx in range(len(items) - 1, -1, -1):
+        amount = items[idx][1]
+        suffix_max[idx] = suffix_max[idx + 1] + max(amount, 0)
+        suffix_min[idx] = suffix_min[idx + 1] + min(amount, 0)
+
+    search_cap = max(max_results * 8, 32)
+    found: list[dict[str, Any]] = []
+
+    def dfs(index: int, current_sum: int, chosen: list[int]) -> None:
+        if len(found) >= search_cap:
+            return
+        if abs(current_sum - target_cents) <= tolerance_cents and chosen:
+            found.append(
+                {
+                    "selected_entry_nos": chosen[:],
+                    "sum_cents": current_sum,
+                }
+            )
+            return
+        if index >= len(items):
+            return
+
+        low = current_sum + suffix_min[index]
+        high = current_sum + suffix_max[index]
+        if high + tolerance_cents < target_cents or low - tolerance_cents > target_cents:
+            return
+
+        entry_no, amount, _age = items[index]
+        chosen.append(entry_no)
+        dfs(index + 1, current_sum + amount, chosen)
+        chosen.pop()
+        dfs(index + 1, current_sum, chosen)
+
+    dfs(0, 0, [])
+    found.sort(key=lambda combo: _combo_fifo_rank(combo, line_map))
+    return found[:max_results]
+
+
+async def _rank_combinations_with_llm(
+    body: SettlementMatchBody,
+    combinations: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not body.use_llm or not body.api_url.strip() or not body.model_name.strip():
+        return combinations[0] if combinations else None
+
+    line_map = {line.entry_no: line for line in body.lines}
+    options: list[dict[str, Any]] = []
+    for idx, combo in enumerate(combinations, start=1):
+        option_lines = []
+        for entry_no in combo["selected_entry_nos"]:
+            line = line_map.get(entry_no)
+            if not line:
+                continue
+            option_lines.append(
+                {
+                    "entryNo": entry_no,
+                    "documentNo": line.document_no,
+                    "remainingAmount": line.remaining_amount,
+                    "description": line.description,
+                    "postingDate": line.posting_date,
+                    "dueDate": line.due_date,
+                }
+            )
+        options.append(
+            {
+                "optionId": idx,
+                "selectedEntryNos": combo["selected_entry_nos"],
+                "sum": round(combo["sum_cents"] / 100, 2),
+                "lines": option_lines,
+            }
+        )
+
+    system_prompt = (
+        "Eres un asistente de liquidación contable. "
+        "Debes elegir UNA combinación de movimientos cuya suma coincida con el importe objetivo. "
+        "Si varias opciones son válidas, prioriza la de facturas con vencimiento más antiguo. "
+        "Responde SOLO JSON: {\"optionId\": number, \"reason\": string}."
+    )
+    user_prompt = json.dumps(
+        {
+            "targetAmount": body.target_amount,
+            "context": body.context,
+            "options": options,
+        },
+        ensure_ascii=False,
+    )
+    payload = {
+        "model": body.model_name.strip(),
+        "temperature": 0,
+        "stream": False,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            response = await client.post(body.api_url.strip(), json=payload)
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+        text = strip_llm_markdown_fence(content.strip())
+        parsed = json.loads(text)
+        option_id = int(parsed.get("optionId", 1))
+        if 1 <= option_id <= len(combinations):
+            return combinations[option_id - 1]
+    except Exception as exc:
+        logger.warning("LLM ranking settlement falló, usando primera combinación: %s", exc)
+    return combinations[0] if combinations else None
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "UtilesIA", "build": APP_BUILD}
@@ -2253,6 +2520,73 @@ async def history_stats(vendor_no: str):
     """Diagnóstico simple del histórico SQL disponible por proveedor."""
     _lines, meta = load_sql_purchase_history_lines(vendor_no)
     return JSONResponse(meta)
+
+
+@app.post("/settlement/match-lines")
+async def settlement_match_lines(body: SettlementMatchBody):
+    """
+    Encuentra líneas pendientes cuya suma coincide con target_amount.
+    Resuelve de forma determinista; si use_llm=true y hay varias combinaciones,
+    el LLM elige la más coherente según descripciones/fechas.
+    """
+    if not body.lines:
+        return JSONResponse(
+            {
+                "ok": False,
+                "found": False,
+                "error": "No se recibieron líneas pendientes.",
+            }
+        )
+
+    if len(body.lines) > body.max_lines:
+        return JSONResponse(
+            {
+                "ok": False,
+                "found": False,
+                "error": f"Demasiadas líneas ({len(body.lines)}). Máximo permitido: {body.max_lines}.",
+            }
+        )
+
+    target_cents = _amount_to_cents(body.target_amount)
+    tolerance_cents = max(_amount_to_cents(body.tolerance), 0)
+    combinations = _find_subset_combinations(
+        body.lines,
+        target_cents,
+        tolerance_cents,
+        max(body.max_results, 1),
+    )
+    if not combinations:
+        return JSONResponse(
+            {
+                "ok": True,
+                "found": False,
+                "error": "No se encontró ninguna combinación que sume el importe indicado.",
+                "target_amount": body.target_amount,
+                "line_count": len(body.lines),
+            }
+        )
+
+    selected = combinations[0]
+    if not selected:
+        return JSONResponse(
+            {
+                "ok": True,
+                "found": False,
+                "error": "No se encontró ninguna combinación que sume el importe indicado.",
+            }
+        )
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "found": True,
+            "selected_entry_nos": selected["selected_entry_nos"],
+            "sum": round(selected["sum_cents"] / 100, 2),
+            "target_amount": body.target_amount,
+            "combinations_found": len(combinations),
+            "method": "fifo_oldest",
+        }
+    )
 
 
 @app.post("/process")
